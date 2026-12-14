@@ -18,7 +18,7 @@ import {
 } from "@/lib/game";
 import { GameContext } from "./game-context";
 
-export type AiMode = "pure" | "hinted" | "assisted" | "wide";
+export type AiMode = "search" | "pure" | "hinted" | "assisted" | "wide";
 
 /** Mirrors lib/engine.ts; kept local so the client bundle never imports the
  * server-side fetch helpers. */
@@ -28,6 +28,8 @@ export type EngineProvider =
   | "ollama27b"
   | "startlux"
   | "startlux27b"
+  | "aixdecision"
+  | "clef2"
   | "jevapi";
 
 export type EngineInfo = {
@@ -50,6 +52,33 @@ export type PromptView = {
   criteria: Record<string, string>;
 };
 
+export type AiPosture = "app" | "space" | "tempo";
+
+export type SearchAudit = {
+  moveNo: number;
+  postureBefore: AiPosture;
+  posture: AiPosture;
+  source: "incumbent" | "rollout" | "model";
+  modelPick: AiPosture | null;
+  modelConfidence: number | null;
+  modelError: string | null;
+  modelMs: number;
+  rolloutMs: number;
+  scores: Record<AiPosture, number>;
+  safety: Outlook | null;
+  note: string;
+};
+
+export type SearchInfo = {
+  posture: AiPosture;
+  postureBefore: AiPosture;
+  depth: number;
+  adviseEvery: number;
+  ranked: { dir: Dir; value: number; gained: number }[];
+  audit: SearchAudit | null;
+  ms: number;
+};
+
 export type Decision = {
   n: number;
   dir: Dir;
@@ -67,6 +96,8 @@ export type Decision = {
   plan?: string;
   outlook: Outlook | null;
   prompt: PromptView | null;
+  /** Present when the search engine chose the move. */
+  search: SearchInfo | null;
   at: number;
 };
 
@@ -100,6 +131,8 @@ const ENGINE_PROVIDERS: EngineProvider[] = [
   "ollama27b",
   "startlux",
   "startlux27b",
+  "aixdecision",
+  "clef2",
   "jevapi",
 ];
 
@@ -147,7 +180,7 @@ const AiContext = createContext<AiContextValue>({
   engines: [],
   provider: null,
   setProvider: () => undefined,
-  mode: "assisted",
+  mode: "search",
   setMode: () => undefined,
   speedMs: 150,
   setSpeedMs: () => undefined,
@@ -177,7 +210,7 @@ export default function AiProvider({ children }: PropsWithChildren) {
   const [error, setError] = useState<string | null>(null);
   const [engine, setEngine] = useState<EngineHealth | null>(null);
   const [provider, setProviderState] = useState<EngineProvider | null>(null);
-  const [mode, setMode] = useState<AiMode>("assisted");
+  const [mode, setMode] = useState<AiMode>("search");
   const [speedMs, setSpeedMs] = useState(150);
   const [decisions, setDecisions] = useState<Decision[]>([]);
   const [moveNo, setMoveNo] = useState(0);
@@ -188,9 +221,15 @@ export default function AiProvider({ children }: PropsWithChildren) {
   const modeRef = useRef(mode);
   const providerRef = useRef<EngineProvider | null>(provider);
   const runIdRef = useRef(0);
+  // Consecutive transient failures; a tunnel recycle costs one dropped request,
+  // not the whole run.
+  const failuresRef = useRef(0);
   const stepRef = useRef(false);
   const moveNoRef = useRef(0);
   const bannedRef = useRef<Set<string>>(new Set());
+  // The search engine's posture is carried across requests; the server returns
+  // the one it actually used so a stale client can never drift.
+  const postureRef = useRef<AiPosture>("app");
   const sigRef = useRef("");
   const abortRef = useRef<AbortController | null>(null);
   const stateRef = useRef({ score: game.score, status: game.status });
@@ -267,6 +306,15 @@ export default function AiProvider({ children }: PropsWithChildren) {
     void refreshHealth();
   }, [refreshHealth]);
 
+  // Keep the header honest: a tunnel recycle can drop the health indicator to
+  // "fetch failed" while the next request already works again.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void refreshHealth(providerRef.current ?? undefined);
+    }, 20000);
+    return () => window.clearInterval(timer);
+  }, [refreshHealth]);
+
   const applyMove = useCallback((decision: Decision, sigBefore: string) => {
     const gameApi = gameRef.current;
     gameApi.moveTiles(
@@ -335,6 +383,7 @@ export default function AiProvider({ children }: PropsWithChildren) {
           moves: moveNoRef.current,
           mode: modeRef.current,
           provider: providerRef.current ?? undefined,
+          posture: postureRef.current,
           exclude: excluded,
         }),
         signal: controller.signal,
@@ -342,6 +391,7 @@ export default function AiProvider({ children }: PropsWithChildren) {
       const data = await response.json().catch(() => ({}));
 
       if (runId !== runIdRef.current) return;
+      failuresRef.current = 0;
       if (!response.ok) {
         throw new Error(
           (data && typeof data.error === "string" && data.error) ||
@@ -355,6 +405,10 @@ export default function AiProvider({ children }: PropsWithChildren) {
         setBusy(false);
         return;
       }
+
+      const search: SearchInfo | null =
+        (data.search as SearchInfo | undefined) ?? null;
+      if (search && search.posture) postureRef.current = search.posture;
 
       const decision: Decision = {
         n: moveNoRef.current + 1,
@@ -372,6 +426,7 @@ export default function AiProvider({ children }: PropsWithChildren) {
         plan: typeof data.move.plan === "string" ? data.move.plan : undefined,
         outlook: data.outlook || null,
         prompt: data.prompt || null,
+        search,
         at: Date.now(),
       };
 
@@ -379,12 +434,31 @@ export default function AiProvider({ children }: PropsWithChildren) {
     } catch (caught) {
       if (caught instanceof Error && caught.name === "AbortError") return;
       if (runId !== runIdRef.current) return;
-      setError(caught instanceof Error ? caught.message : String(caught));
+      const message = caught instanceof Error ? caught.message : String(caught);
+      busyRef.current = false;
+      setBusy(false);
+      // A dropped socket (tunnel recycle, provider restart) is not a reason to
+      // end the run: retry twice with a fresh request, then give up loudly.
+      const transient =
+        /fetch failed|cannot reach|ECONN|socket|timed out|HTTP 5\d\d|5\d\d\b/i.test(
+          message,
+        );
+      if (transient && runningRef.current && failuresRef.current < 2) {
+        failuresRef.current += 1;
+        setError(
+          message +
+            " · 自动重试 " +
+            failuresRef.current +
+            "/2（链路抖动，无需操作）",
+        );
+        setTick((value) => value + 1);
+        return;
+      }
+      failuresRef.current = 0;
+      setError(message);
       runningRef.current = false;
       stepRef.current = false;
       setRunning(false);
-      busyRef.current = false;
-      setBusy(false);
     }
   }, [applyMove]);
 
@@ -416,6 +490,7 @@ export default function AiProvider({ children }: PropsWithChildren) {
       setMoveNo(0);
       setDecisions([]);
       bannedRef.current.clear();
+      postureRef.current = "app";
       gameRef.current.startGame();
     }
     runIdRef.current += 1;
@@ -461,6 +536,7 @@ export default function AiProvider({ children }: PropsWithChildren) {
     moveNoRef.current = 0;
     setMoveNo(0);
     setDecisions([]);
+    postureRef.current = "app";
     setError(null);
     busyRef.current = false;
     setBusy(false);

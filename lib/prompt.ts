@@ -14,9 +14,10 @@ import {
   type RankedMove,
 } from "./game";
 
-export type Mode = "pure" | "hinted" | "assisted" | "wide";
+export type Mode = "pure" | "hinted" | "assisted" | "wide" | "search";
 
 export const MODE_LABEL: Record<Mode, string> = {
+  search: "搜索执招 · 模型定姿态",
   assisted: "裁决 · 2 候选（快）",
   hinted: "自选 · 4 候选（慢）",
   wide: "两步行棋 · 8 候选",

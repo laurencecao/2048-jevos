@@ -1,11 +1,30 @@
 import { useContext } from "react";
 import { GameContext } from "@/context/game-context";
-import { useAi, type AiMode, type EngineProvider } from "@/context/ai-context";
+import {
+  useAi,
+  type AiMode,
+  type EngineProvider,
+  type SearchAudit,
+} from "@/context/ai-context";
 import { DIR_ARROW, DIR_LABEL, type Dir } from "@/lib/game";
 import { MODE_LABEL } from "@/lib/prompt";
 import styles from "@/styles/ai-panel.module.css";
 
-const MODES: AiMode[] = ["assisted", "hinted", "wide", "pure"];
+const MODES: AiMode[] = ["search", "assisted", "hinted", "wide", "pure"];
+
+/** Mirrors POSTURE_LABEL in lib/search.ts; kept local so the client bundle
+ * never pulls in the 65536-entry search tables. */
+const POSTURE_NAMES: Record<string, string> = {
+  app: "稳健",
+  space: "开阔",
+  tempo: "抢分",
+};
+
+const SOURCE_NAMES: Record<string, string> = {
+  incumbent: "维持原姿态",
+  rollout: "rollout 改选",
+  model: "模型提议被采纳",
+};
 
 function planLabel(plan: string): string {
   const parts = plan.split("+");
@@ -33,6 +52,13 @@ const ENGINE_FALLBACK: {
     model: "StartLux-Decision-v1.1-27B-Instant",
     transport: "gpu",
   },
+  {
+    id: "aixdecision",
+    label: "aixdecision",
+    model: "aiXdecision-261115",
+    transport: "gpu",
+  },
+  { id: "clef2", label: "clef-2", model: "clef-2（决策头）", transport: "gpu" },
   {
     id: "jevapi",
     label: "jev-api",
@@ -70,6 +96,17 @@ export default function AiPanel() {
         ? styles.warn
         : styles.bad;
 
+  // The advisory only fires every N moves; keep showing the last decision so the
+  // audit trail does not blink away one move after it appears.
+  let recentAudit: SearchAudit | null = null;
+  for (let i = ai.decisions.length - 1; i >= 0; i -= 1) {
+    const audit = ai.decisions[i].search?.audit ?? null;
+    if (audit) {
+      recentAudit = audit;
+      break;
+    }
+  }
+
   const cell = (dir: Dir) => {
     const probability = last?.probabilities?.[dir] ?? 0;
     const legal = last ? last.legal.includes(dir) : true;
@@ -99,7 +136,12 @@ export default function AiPanel() {
       <div className={styles.head}>
         <div>
           <div className={styles.title}>AI 接管</div>
-          <div className={styles.sub}>{engineLabel} · 每步由模型选方向</div>
+          <div className={styles.sub}>
+            {engineLabel} ·{" "}
+            {ai.mode === "search"
+              ? "搜索执行 · 模型定姿态"
+              : "每步由模型选方向"}
+          </div>
         </div>
         <div className={styles.engine}>
           <span
@@ -211,21 +253,33 @@ export default function AiPanel() {
         <div className={styles.decisionBody}>
           <div className={styles.decisionTitle}>
             {last ? `第 ${last.n} 步 · ${DIR_LABEL[last.dir]}` : "等待第一步"}
-            {last && (
+            {last?.search ? (
+              <span className={styles.badge + " " + styles.good}>
+                姿态 {POSTURE_NAMES[last.search.posture] ?? last.search.posture}
+              </span>
+            ) : last ? (
               <span className={styles.badge + " " + confidenceTone}>
                 置信 {pct(last.confidence)}
               </span>
-            )}
+            ) : null}
           </div>
           <div className={styles.meta}>
-            {last
-              ? `${fmtMs(last.latencyMs)} · ${last.tokens || 0} tok · ${
-                  last.candidates.length
-                } 个候选` +
-                (last.plan && last.plan.includes("+")
-                  ? ` · 计划 ${planLabel(last.plan)}`
-                  : "")
-              : "点「让 AI 开始」，或先手动玩几步再让它接手"}
+            {last?.search
+              ? `${fmtMs(last.search.ms)} · 搜索深度 ${last.search.depth} · ${
+                  last.search.ranked.length
+                } 个方向 · ${
+                  last.search.adviseEvery > 0
+                    ? `每 ${last.search.adviseEvery} 步问一次模型`
+                    : "纯搜索（战略层关闭）"
+                }`
+              : last
+                ? `${fmtMs(last.latencyMs)} · ${last.tokens || 0} tok · ${
+                    last.candidates.length
+                  } 个候选` +
+                  (last.plan && last.plan.includes("+")
+                    ? ` · 计划 ${planLabel(last.plan)}`
+                    : "")
+                : "点「让 AI 开始」，或先手动玩几步再让它接手"}
           </div>
           {last?.skipped && (
             <div className={styles.note}>唯一合法走法，未调用模型</div>
@@ -237,6 +291,40 @@ export default function AiPanel() {
           )}
         </div>
       </div>
+
+      {recentAudit && (
+        <div className={styles.audit}>
+          <div className={styles.auditHead}>
+            最近一次战略决策 · 第 {recentAudit.moveNo} 步 ·{" "}
+            {SOURCE_NAMES[recentAudit.source] ?? recentAudit.source}
+          </div>
+          <div className={styles.auditRow}>
+            <span>
+              姿态 {POSTURE_NAMES[recentAudit.postureBefore] ?? "?"} →{" "}
+              <b>{POSTURE_NAMES[recentAudit.posture] ?? recentAudit.posture}</b>
+            </span>
+            <span>
+              rollout {recentAudit.scores.app} / {recentAudit.scores.space} /{" "}
+              {recentAudit.scores.tempo}
+            </span>
+          </div>
+          <div className={styles.auditRow}>
+            <span>
+              模型{" "}
+              {recentAudit.modelPick
+                ? `${POSTURE_NAMES[recentAudit.modelPick]} · 置信 ${pct(
+                    recentAudit.modelConfidence ?? 0,
+                  )}`
+                : "未回答"}
+            </span>
+            <span>
+              {fmtMs(recentAudit.modelMs)} 模型 · {fmtMs(recentAudit.rolloutMs)}{" "}
+              校验
+            </span>
+          </div>
+          <div className={styles.auditNote}>{recentAudit.note}</div>
+        </div>
+      )}
 
       <div className={styles.dpad}>
         <div />

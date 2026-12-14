@@ -7,7 +7,9 @@
 - **jevos**（默认）：C++ / OpenVINO int8，纯 CPU；
 - **ollama**：`clef-flash:9b`（decision 模型，Q8_0），有 GPU 时自动跑 GPU；
 - **ollama-27b**：`clef:27b`（27B Q4_K_M，约 18 GB），同一个 ollama 守护进程，
-  需要把层摊到多张卡上（`deploy/ollama-gpu.sh`）。
+  需要把层摊到多张卡上（`deploy/ollama-gpu.sh`）；
+- **aixdecision**：aiXcoder 的 `aiXdecision-261115`（4B，Qwen3.5-4B BF16），
+  走它自己的 `/v1/decisions` 协议，由 `lib/engine.ts` 双向适配。
 
 ![screenshot](docs/screenshot.png)
 
@@ -51,14 +53,16 @@ npm run dev:all                 # 起 jevos（.jevos/jev 或 JEVOS_DIR）+ next 
 
 ## 推理引擎：jevos、ollama 与 StartLux（可在配置中切换）
 
-| 引擎            | 传输                | 默认地址                 | 默认模型                                       | 适用                                   |
-| --------------- | ------------------- | ------------------------ | ---------------------------------------------- | -------------------------------------- |
-| `jevos`（默认） | CPU · OpenVINO int8 | `http://127.0.0.1:8017`  | `jev-latest`（实际 `jevos-v5`）                | 单机无 GPU，零依赖                     |
-| `ollama`        | GPU（有卡时）       | `http://127.0.0.1:11434` | `clef-flash:9b`                                | 已有 ollama / GPU 空闲的机器           |
-| `ollama27b`     | GPU · 多卡分摊      | `http://127.0.0.1:11434` | `clef:27b`（27B Q4_K_M）                       | 想在同一个 ollama 里再放一个更大的脑子 |
-| `startlux`      | GPU · llama.cpp     | `http://127.0.0.1:8081`  | `StartLux-Decision-v1.1-9B-Instant`（Q8_0）    | 有 GGUF + 想换一个决策模型             |
-| `startlux27b`   | GPU · llama.cpp     | `http://127.0.0.1:8082`  | `StartLux-Decision-v1.1-27B-Instant`（Q4_K_M） | 同机想同时留一个更大的脑子             |
-| `jevapi`        | 云端 · HTTPS        | **无默认**（`.env` 配）  | **无默认**（`.env` 配，示例 `jev-latest`）     | 不想在本机跑模型 / 有 Jev API 额度     |
+| 引擎            | 传输                    | 默认地址                 | 默认模型                                       | 适用                                     |
+| --------------- | ----------------------- | ------------------------ | ---------------------------------------------- | ---------------------------------------- |
+| `jevos`（默认） | CPU · OpenVINO int8     | `http://127.0.0.1:8017`  | `jev-latest`（实际 `jevos-v5`）                | 单机无 GPU，零依赖                       |
+| `ollama`        | GPU（有卡时）           | `http://127.0.0.1:11434` | `clef-flash:9b`                                | 已有 ollama / GPU 空闲的机器             |
+| `ollama27b`     | GPU · 多卡分摊          | `http://127.0.0.1:11434` | `clef:27b`（27B Q4_K_M）                       | 想在同一个 ollama 里再放一个更大的脑子   |
+| `startlux`      | GPU · llama.cpp         | `http://127.0.0.1:8081`  | `StartLux-Decision-v1.1-9B-Instant`（Q8_0）    | 有 GGUF + 想换一个决策模型               |
+| `startlux27b`   | GPU · llama.cpp         | `http://127.0.0.1:8082`  | `StartLux-Decision-v1.1-27B-Instant`（Q4_K_M） | 同机想同时留一个更大的脑子               |
+| `aixdecision`   | GPU · PyTorch BF16      | `http://127.0.0.1:8090`  | `aiXdecision-261115`（4B，Qwen3.5-4B）         | 想用 aiXcoder 的软件工程决策模型         |
+| `clef2`         | GPU · llama.cpp（补丁） | `http://127.0.0.1:8091`  | `clef-2`（Q4_K_M + 联合决策头，多模态）        | 想用 System-1 决策头：单次前向直接出概率 |
+| `jevapi`        | 云端 · HTTPS            | **无默认**（`.env` 配）  | **无默认**（`.env` 配，示例 `jev-latest`）     | 不想在本机跑模型 / 有 Jev API 额度       |
 
 ollama ≥ 0.40 为 decision 模型（如 `clef-flash:9b`）提供 **`/v1/systemone`**，StartLux-Decision 的
 `startlux-decide serve` 也提供同一协议；请求与响应和 jevos 逐字段一致：
@@ -68,6 +72,42 @@ POST {endpoint}/v1/systemone   { model, state, questions }  →  { answers, usag
 ```
 
 所以切引擎**不改 prompt、不改 API 形状**——只换 endpoint 与模型名。完整的引擎抽象在 `lib/engine.ts`。
+
+`aixdecision` 与 `clef2` 是例外：两者都说自己的决策协议 `POST /v1/decisions`，但请求形状不同 ——
+aiXdecision 用 `input` + 数组型 `questions`（答案也是数组），Clef-2 用 `state` + 以名字为键的
+`questions` 对象（choice 带 `criteria` 映射、score 带分级数组，答案按名字索引）。
+`lib/engine.ts` 各有一层双向适配，把这套 `state/questions` 翻成对方的请求、再把答案翻回统一的
+`answers` 映射；`move.ts` 与 UI 完全不需要知道这个差别。
+
+### aiXdecision（4B，独立运行时）
+
+它不是 GGUF，不能用 ollama 或 llama.cpp 加载：模型卡要求用官方运行时（双向 prompt 注意力 +
+单 token 读数头）起服务，所以是一套 Docker 镜像 + `/v1/decisions`。
+
+```bash
+# 1) GPU 主机上（模型与代码都在 /data/home/laurence/game2048）
+hf download aiXcoder/aiXdecision-261115 --local-dir /data/home/laurence/game2048/models/aiXdecision-261115
+cp deploy/aixdecision.sh /data/home/laurence/game2048/
+/data/home/laurence/game2048/aixdecision.sh build   # 拉依赖 + 编译 causal_conv1d + 建镜像（一次）
+/data/home/laurence/game2048/aixdecision.sh start   # 127.0.0.1:8090
+
+# 2) 应用：两种放法
+#    A（推荐，无隧道）：页面也跑在 160 上，和模型同机
+rsync -az --exclude node_modules --exclude .next --exclude .git --exclude .run --exclude .jevos \
+  ./ laurence@10.0.2.160:/data/home/laurence/game2048/jevos/
+ssh laurence@10.0.2.160 'cd /data/home/laurence/game2048/jevos && npm ci && npm run build'
+ssh laurence@10.0.2.160 'cd /data/home/laurence/game2048/jevos && bash deploy/host-app.sh start'
+#    页面：http://10.0.2.160:3101（该机 3000/3100 已被占用）
+#    进程由 tmux 会话 jevos-web 托管：这台机的 sshd 会把 ssh 会话里起的后台进程继续挂
+#    在会话上（setsid/nohup 也不放），交给 tmux 后 start/restart 命令几秒内返回。
+
+#    B（备用，应用留在本机）：把端口转出来，断线自动重连
+bash deploy/tunnel.sh start          # 不要用裸 ssh -N：它会静默退出，应用随之 fetch failed
+# 然后在页面「引擎」下拉里选 aixdecision / clef-2（或 .env 里 AI_PROVIDER=...）
+```
+
+镜像默认只绑 `127.0.0.1:8090`；服务端把 9 GB 权重加载完、`GET /health` 返回
+`{"status":"ok"}` 之后才开始接请求（冷启动约 1–3 分钟）。
 
 > `clef-flash:9b` 只支持 decision 协议：`/api/chat` 与 `/api/generate` 会返回
 > `does not support chat` / `does not support generate`，这是正常的，必须走 `/v1/systemone`。
@@ -253,18 +293,21 @@ JEV_API_MODEL=jev-latest                 # 可选，缺省 jev-latest
 
 棋盘上方的小圆点：绿色=空闲，橙色脉冲=jevos 正在推理，灰色=暂停。
 
-## 四种决策模式
+## 五种决策模式
 
-| 模式                            | 给模型的候选                    | 约延迟                                         | 说明                                                                                                           |
-| ------------------------------- | ------------------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| **裁决 · 2 候选（快）**（默认） | 启发式排名前 2 的合法走法       | jevos ~1.3 s · ollama ~0.4 s · startlux ~1.0 s | 先用 1-ply 启发式把明显差的走法筛掉，再由模型二选一。测试局 145 步 / 最高块 128                                |
-| **自选 · 4 候选（慢）**         | 全部合法走法，附带启发式评分    | jevos ~2.5 s · ollama ~0.7 s · startlux ~1.2 s | 模型看到完整局面 + 每个方向的 `eval`，自主性更高                                                               |
-| **两步行棋 · 8 候选**           | 8 个两步行棋计划（第一步+后续） | 未在真机实测（待 10.0.2.160 可达）             | 4 个方向 × 后续走法里按启发式取 8 个计划，覆盖每个第一步；模型选计划，**只执行第一步**，第二步待新块落定后重算 |
-| **纯模型 · 无提示**             | 全部合法走法，不带评分          | jevos ~2.5 s · ollama ~0.7 s · startlux ~1.2 s | 最"裸"的模型；测试局 108 步 / 最高块 64                                                                        |
+| 模式                              | 给模型的候选                        | 约延迟                                         | 说明                                                                                                                                                                                          |
+| --------------------------------- | ----------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **搜索执招 · 模型定姿态**（默认） | 每步不调模型；每 120 步一次战略选择 | 每步 ~45 ms（含 HTTP）· 战略决策 ~1.5 s/120 步 | 期望极大（expectimax，置换表 + 自适应深度 3–6 + 概率剪枝）直接落子；模型只在"稳健/开阔/抢分"三种评估姿态里提议，短 rollout 校验通过才换。160 实测 seed 11/12：79,408（4096）/ 133,028（8192） |
+| **裁决 · 2 候选（快）**           | 启发式排名前 2 的合法走法           | jevos ~1.3 s · ollama ~0.4 s · startlux ~1.0 s | 先用 1-ply 启发式把明显差的走法筛掉，再由模型二选一。测试局 145 步 / 最高块 128                                                                                                               |
+| **自选 · 4 候选（慢）**           | 全部合法走法，附带启发式评分        | jevos ~2.5 s · ollama ~0.7 s · startlux ~1.2 s | 模型看到完整局面 + 每个方向的 `eval`，自主性更高                                                                                                                                              |
+| **两步行棋 · 8 候选**             | 8 个两步行棋计划（第一步+后续）     | 未在真机实测（待 10.0.2.160 可达）             | 4 个方向 × 后续走法里按启发式取 8 个计划，覆盖每个第一步；模型选计划，**只执行第一步**，第二步待新块落定后重算                                                                                |
+| **纯模型 · 无提示**               | 全部合法走法，不带评分              | jevos ~2.5 s · ollama ~0.7 s · startlux ~1.2 s | 最"裸"的模型；测试局 108 步 / 最高块 64                                                                                                                                                       |
 
 > 2048 每步只有 4 个方向，所以"8 候选"必须以**两步行棋计划**为单位（`left+up` 这类 id）：候选描述里是走完两步后的棋盘与启发式评分，模型回答计划 id，服务端只落它的第一步。协议与落子映射已用本地假引擎端到端验证（8 个 plan id、只落第一步、模型只答方向时按该方向内最高概率计划解析、答未知值时 `fallback: true`）。
 
-> **为什么默认不是"纯模型"？** jevos / clef 都是通用决策模型（yes/no、choice、score），不是 2048 求解器。它们的空间规划能力有限，纯 4 选 1 通常在 64 块左右结束。默认模式用一个很小的 1-ply 启发式做**候选过滤**，最终选择仍由模型做出；面板会把"哪些走法进了候选、概率各是多少"全部显示出来，不藏规则。想比较模型自己有多强，切到"纯模型"即可。
+> **为什么默认是"搜索执招"？** 2048 是完全可观测、带随机新块的 MDP，强弱由搜索深度与评估函数决定，不是语言先验。实测把 1-ply 启发式交给模型逐步选招，每 3 步就有 1 步改坏，整局 3,108 分（还不如启发式自己的 10,849）。换成参考实现级的 expectimax（调优权重 + 置换表 + 自适应深度 + 概率剪枝）后，160 上 seed 11–14 分别 79,408 / 133,028 / 173,236 / 133,044，四局三局到 8192。模型的价值在"提出可被验证的战略假设"，不在逐格判断。
+
+> **为什么不是"纯模型"？** jevos / clef 都是通用决策模型（yes/no、choice、score），不是 2048 求解器。它们的空间规划能力有限，纯 4 选 1 通常在 64 块左右结束。默认模式用一个很小的 1-ply 启发式做**候选过滤**，最终选择仍由模型做出；面板会把"哪些走法进了候选、概率各是多少"全部显示出来，不藏规则。想比较模型自己有多强，切到"纯模型"即可。
 
 启发式只做候选排序（空格数、单调性、最大块是否在角、可合并对数），不直接落子；真正的落子来自 `/api/jevos/move` 返回的 `choice`。
 
@@ -275,7 +318,8 @@ JEV_API_MODEL=jev-latest                 # 可选，缺省 jev-latest
   │  POST /api/jevos/move { board, score, moves, mode, provider, exclude }
   ▼
 Next.js API 路由（同源，无 CORS）
-  │  按 provider 选引擎（lib/engine.ts）
+  │  mode=search：lib/search.ts 的 expectimax 直接落子（每 120 步问一次模型定姿态）
+  │  其它 mode：按 provider 选引擎（lib/engine.ts）
   ├──> jevos  http://127.0.0.1:8017/v1/systemone   （CPU · OpenVINO int8）
   ├──> ollama   http://127.0.0.1:11434/v1/systemone （GPU · clef-flash:9b）
   ├──> ollama27b http://127.0.0.1:11434/v1/systemone （GPU · clef:27b，多卡分摊）

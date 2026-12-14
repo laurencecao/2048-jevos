@@ -418,6 +418,38 @@
   opacity: 0.45;
 }
 
+.audit {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(242, 177, 121, 0.22);
+  font-size: 10px;
+}
+
+.auditHead {
+  margin-bottom: 4px;
+  color: #f2b179;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+
+.auditRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  opacity: 0.8;
+  font-variant-numeric: tabular-nums;
+}
+
+.auditNote {
+  margin-top: 4px;
+  opacity: 0.6;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
 @media (max-width: 900px) {
   .panel {
     width: 100%;
