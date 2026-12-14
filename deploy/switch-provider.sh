@@ -6,6 +6,7 @@
 #   bash deploy/switch-provider.sh ollama27b [model]   # 27B clef:27b
 #   bash deploy/switch-provider.sh startlux      # 9B  on :8081
 #   bash deploy/switch-provider.sh startlux27b   # 27B on :8082
+#   bash deploy/switch-provider.sh aixdecision   # aiXdecision 4B on :8090
 #   bash deploy/switch-provider.sh jevapi        # hosted API, URL/key stay in deploy.env
 #
 # The web UI can also switch engines per browser session without touching
@@ -23,9 +24,9 @@ ENV_FILE="$DATA_DIR/deploy.env"
 PROVIDER="${1:-}"
 MODEL="${2:-}"
 case "$PROVIDER" in
-  jevos|ollama|ollama27b|startlux|startlux27b|jevapi) ;;
+  jevos|ollama|ollama27b|startlux|startlux27b|aixdecision|jevapi) ;;
   *)
-    echo "usage: bash deploy/switch-provider.sh jevos|ollama|ollama27b|startlux|startlux27b|jevapi [model]" >&2
+    echo "usage: bash deploy/switch-provider.sh jevos|ollama|ollama27b|startlux|startlux27b|aixdecision|jevapi [model]" >&2
     exit 2
     ;;
 esac
@@ -39,6 +40,7 @@ grep -E '^OLLAMA_MODEL=' "$ENV_FILE" >> "$tmp" || echo "OLLAMA_MODEL=\"clef-flas
 grep -E '^OLLAMA27_MODEL=' "$ENV_FILE" >> "$tmp" || echo "OLLAMA27_MODEL=\"clef:27b\"" >> "$tmp"
 grep -E '^STARTLUX_MODEL=' "$ENV_FILE" >> "$tmp" || echo "STARTLUX_MODEL=\"StartLux-Decision-v1.1-9B-Instant\"" >> "$tmp"
 grep -E '^STARTLUX27_MODEL=' "$ENV_FILE" >> "$tmp" || echo "STARTLUX27_MODEL=\"StartLux-Decision-v1.1-27B-Instant\"" >> "$tmp"
+grep -E '^AIXDECISION_MODEL=' "$ENV_FILE" >> "$tmp" || echo "AIXDECISION_MODEL=\"aiXdecision-261115\"" >> "$tmp"
 grep -E '^JEV_API_MODEL=' "$ENV_FILE" >> "$tmp" || echo "JEV_API_MODEL=\"jev-latest\"" >> "$tmp"
 if [ -n "$MODEL" ]; then
   case "$PROVIDER" in
@@ -53,6 +55,9 @@ if [ -n "$MODEL" ]; then
       ;;
     startlux27b)
       sed -i.bak -E "s|^STARTLUX27_MODEL=.*|STARTLUX27_MODEL=\"$MODEL\"|" "$tmp" && rm -f "$tmp.bak"
+      ;;
+    aixdecision)
+      sed -i.bak -E "s|^AIXDECISION_MODEL=.*|AIXDECISION_MODEL=\"$MODEL\"|" "$tmp" && rm -f "$tmp.bak"
       ;;
     jevapi)
       sed -i.bak -E "s|^JEV_API_MODEL=.*|JEV_API_MODEL=\"$MODEL\"|" "$tmp" && rm -f "$tmp.bak"

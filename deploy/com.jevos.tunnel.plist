@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  可选：让隧道在登录时自动起、崩了自动拉起。
+  install:  sed "s#__REPO__#$(pwd)#g" deploy/com.jevos.tunnel.plist > ~/Library/LaunchAgents/com.jevos.tunnel.plist
+            launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jevos.tunnel.plist
+  remove:   launchctl bootout gui/$(id -u)/com.jevos.tunnel
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.jevos.tunnel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>__REPO__/deploy/tunnel.sh</string>
+    <string>up</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO__</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>__REPO__/.run/launchd.out.log</string>
+  <key>StandardErrorPath</key><string>__REPO__/.run/launchd.err.log</string>
+</dict>
+</plist>

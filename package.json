@@ -13,7 +13,8 @@
     "check-code": "prettier --check .",
     "format": "prettier --write .",
     "test": "jest --watch",
-    "test-coverage": "jest --coverage --verbose"
+    "test-coverage": "jest --coverage --verbose",
+    "play:aixdecision": "node scripts/aix-play.mjs --provider aixdecision"
   },
   "dependencies": {
     "@types/node": "20.5.1",

@@ -28,6 +28,9 @@ yarn-error.log*
 # local env files
 .env*.local
 
+# ssh tunnel supervisor pid/log (deploy/tunnel.sh)
+/.run/
+
 # jevos runtime (binary + 679 MB model + logs + pids)
 /.jevos/
 # data-dir pointer written by deploy/install.sh

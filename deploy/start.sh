@@ -42,7 +42,7 @@ wait_healthy() { # url timeout_s
   return 1
 }
 
-if [ "$AI_PROVIDER" = "ollama" ] || [ "$AI_PROVIDER" = "ollama27b" ] || [ "$AI_PROVIDER" = "startlux" ] || [ "$AI_PROVIDER" = "startlux27b" ] || [ "$AI_PROVIDER" = "jevapi" ]; then
+if [ "$AI_PROVIDER" = "ollama" ] || [ "$AI_PROVIDER" = "ollama27b" ] || [ "$AI_PROVIDER" = "startlux" ] || [ "$AI_PROVIDER" = "startlux27b" ] || [ "$AI_PROVIDER" = "aixdecision" ] || [ "$AI_PROVIDER" = "jevapi" ]; then
   log "provider=$AI_PROVIDER: not starting jevos (set AI_PROVIDER=jevos to switch back)"
 elif healthy "http://127.0.0.1:$JEVOS_PORT/health"; then
   log "jevos already healthy on $JEVOS_PORT"

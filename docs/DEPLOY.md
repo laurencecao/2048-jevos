@@ -379,6 +379,80 @@ curl -s -X POST http://127.0.0.1:3000/api/jevos/move \
 
 ---
 
+## 2.4 · aiXdecision 后端（`aixdecision`，4B，独立运行时）
+
+`aiXcoder/aiXdecision-261115` 是 4B 的**文本决策模型**（Qwen3.5-4B 基座，BF16，Apache-2.0）。
+它**不是 GGUF**：模型卡明确要求用官方运行时的双向 prompt 注意力 + 单 token 读数头，
+所以既不能 `ollama pull` 也不能 `llama-server -m` 加载，必须走官方镜像。
+
+### 它与其它引擎的唯一区别：协议
+
+其它引擎都实现 `/v1/systemone`；aiXdecision 实现的是：
+
+```text
+POST {endpoint}/v1/decisions
+{ model, input: "<证据文本>", questions: [ {type:"choice"|"score"|"predicate", name, instructions, ...} ] }
+  → { model, answers: [ {type, name, choice|score|probability, probabilities:[...] } ], usage }
+```
+
+`lib/engine.ts` 里有 `toAixRequest` / `fromAixResponse` 两个纯函数做双向翻译：
+`criteria`（候选 id → 描述）变成 `choices[]`，`criteria`（档位标签数组）变成 `levels[]`，
+回来的 **answers 数组**再按 `name` 装回 `answers` 映射。`move.ts`、UI、prompt 一行都不用改。
+
+### 部署形态
+
+服务跑在 GPU 主机上（本仓库的开发环境是 `laurence@10.0.2.160`，目录
+`/data/home/laurence/game2048`），应用只连它：
+
+```bash
+# —— GPU 主机 ——
+hf download aiXcoder/aiXdecision-261115 --local-dir /data/home/laurence/game2048/models/aiXdecision-261115
+git clone https://github.com/aixcoder-plugin/aiXdecision-4b \
+  /data/home/laurence/game2048/aiXdecision-4b
+cp deploy/aixdecision.sh /data/home/laurence/game2048/
+/data/home/laurence/game2048/aixdecision.sh build   # 一次：拉依赖 + 编译 causal_conv1d + 建镜像
+/data/home/laurence/game2048/aixdecision.sh start   # 监听 127.0.0.1:8090
+/data/home/laurence/game2048/aixdecision.sh status
+
+# —— 应用这一侧 ——
+ssh -N -L 8090:127.0.0.1:8090 laurence@10.0.2.160
+# .env.local（或 deploy.env）：
+#   AI_PROVIDER=aixdecision
+#   AIXDECISION_URL=http://127.0.0.1:8090
+#   AIXDECISION_MODEL=aiXdecision-261115
+bash deploy/start.sh
+```
+
+`deploy/aixdecision.sh start` 会等到 `/health` 返回 `"status":"ok"` 才退出（首次冷启动要加载
+9 GB 权重并预热 Triton 内核，约 1–3 分钟）；容器默认**只绑 127.0.0.1:8090**。
+
+### 判据
+
+```bash
+curl -s http://127.0.0.1:8090/health
+# {"status":"ok","model":"aiXdecision-261115","backend":"pytorch","prompt_attention":"bidirectional",...}
+
+curl -s 'http://127.0.0.1:3000/api/jevos/health?provider=aixdecision'
+# {"ok":true,"provider":"aixdecision","transport":"gpu","model":"aiXdecision-261115",...}
+
+curl -s -X POST http://127.0.0.1:3000/api/jevos/move -H 'Content-Type: application/json' \
+  -d '{"provider":"aixdecision","board":[[2,2,0,0],[4,0,0,0],[0,0,0,0],[0,0,0,0]],"score":12,"moves":3,"mode":"assisted"}'
+# {"move":{"choice":"left","plan":"left","probabilities":{...},...},"outlook":{"score":...,"label":...}}
+```
+
+### 必须知道的四点
+
+1. **只暴露一张卡**：PyTorch 后端要求 `torch.cuda.device_count() == 1`，所以容器用
+   `--gpus "device=N"`，不是 `all`。
+2. **BF16 权重 9 GB**：A2（15 GB）单卡可跑；若显存紧张可加 `--max-model-len` 降上下文
+   （决策 prompt 只有几百 token，默认 65536 没必要）。
+3. **镜像要自己构建**：官方不提供预构建镜像；`build` 会把 pinned wheels 与
+   `causal_conv1d`（按 `TORCH_CUDA_ARCH_LIST`，A2 是 `8.6`）编译进镜像，首次约 10–20 分钟。
+4. **温度固定在模型里**：`predicate 1.5 / choice 1.3 / score 1.3`，不是请求参数；
+   app 侧只读概率，不重新标定。
+
+---
+
 ## 3 · Agent 自主安装清单
 
 每一步都给出**通过判据**；任何一步不通过就停在原地，不要继续往下装。

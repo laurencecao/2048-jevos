@@ -31,6 +31,8 @@ export type ProviderId =
   | "ollama27b"
   | "startlux"
   | "startlux27b"
+  | "aixdecision"
+  | "clef2"
   | "jevapi";
 
 export type EngineConfig = {
@@ -68,6 +70,8 @@ export const PROVIDERS: ProviderId[] = [
   "ollama27b",
   "startlux",
   "startlux27b",
+  "aixdecision",
+  "clef2",
   "jevapi",
 ];
 
@@ -118,6 +122,28 @@ const DEFAULTS = {
     transport: "gpu" as const,
     hint: "Start both models: bash deploy/startlux-both.sh (27B decision API on 8082)",
   },
+  aixdecision: {
+    // aiXcoder's 4B decision model (Qwen3.5-4B base, BF16) served by the
+    // project's own runtime: POST /v1/decisions with an evidence input and a
+    // list of typed questions, answered as an array. lib/engine.ts translates
+    // between that schema and the /v1/systemone shape the app uses.
+    url: "http://127.0.0.1:8090",
+    model: "aiXdecision-261115",
+    label: "aixdecision",
+    transport: "gpu" as const,
+    hint: "Start the container on the GPU host: bash deploy/aixdecision.sh start (then forward port 8090, see .env.example)",
+  },
+  clef2: {
+    // Clef-2 (py-model Q4_K_M, joint decision head) on the patched llama.cpp
+    // runtime. Same decision protocol as aiXdecision but a different schema:
+    // questions is an object keyed by name, choice carries a criteria map and
+    // score carries a level array; /v1/decisions answers probabilities only.
+    url: "http://127.0.0.1:8091",
+    model: "clef-2",
+    label: "clef-2",
+    transport: "gpu" as const,
+    hint: "Start Clef-2 on the GPU host: cd /data/home/laurence/clef2 && ./scripts/start_s1.sh (port 8091)",
+  },
   jevapi: {
     // Hosted Jev API. No default URL and no default key: the operator of this
     // deployment sets JEV_API_URL + JEV_API_KEY in .env. An empty endpoint
@@ -137,11 +163,15 @@ const ENV_KEYS: Record<ProviderId, { url: string; model: string }> = {
   ollama27b: { url: "OLLAMA27_URL", model: "OLLAMA27_MODEL" },
   startlux: { url: "STARTLUX_URL", model: "STARTLUX_MODEL" },
   startlux27b: { url: "STARTLUX27_URL", model: "STARTLUX27_MODEL" },
+  aixdecision: { url: "AIXDECISION_URL", model: "AIXDECISION_MODEL" },
+  clef2: { url: "CLEF2_URL", model: "CLEF2_MODEL" },
   jevapi: { url: "JEV_API_URL", model: "JEV_API_MODEL" },
 };
 
 /** Decision route. Hosted deployments occasionally mount it elsewhere. */
 function decisionPath(id: ProviderId): string {
+  if (id === "aixdecision") return env("AIXDECISION_PATH") || "/v1/decisions";
+  if (id === "clef2") return env("CLEF2_PATH") || "/v1/decisions";
   if (id === "jevapi") return env("JEV_API_PATH") || "/v1/systemone";
   return "/v1/systemone";
 }
@@ -234,6 +264,42 @@ function tunnelAgent(proxy: string): https.Agent {
   return agent;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * A recycled SSH tunnel / proxy closes the pooled socket; undici surfaces it as
+ * a TypeError ("fetch failed") or an ECONNRESET-style cause. The retry opens a
+ * fresh connection, which is exactly what recovers. Timeouts are NOT retried:
+ * the model may simply be slow, and a second 60 s wait would double the stall.
+ */
+export function isTransientNetworkError(error: unknown): boolean {
+  // Duck-typed on purpose: errors raised in another realm (jest's vm context,
+  // worker threads) fail `instanceof Error` while being perfectly good errors.
+  if (!error || typeof error !== "object") return false;
+  const err = error as {
+    name?: string;
+    message?: string;
+    cause?: { code?: string; message?: string };
+  };
+  const name = err.name ?? "";
+  if (name === "AbortError" || name === "TimeoutError") return false;
+  const message = [err.message, err.cause?.code, err.cause?.message]
+    .filter(Boolean)
+    .join(" ");
+  // undici reports a dropped socket as TypeError("fetch failed") + UND_ERR_SOCKET.
+  if (
+    name === "TypeError" &&
+    /fetch failed|socket|other side closed|UND_ERR/i.test(message)
+  ) {
+    return true;
+  }
+  return /ECONNRESET|ECONNREFUSED|EPIPE|UND_ERR|other side closed|fetch failed/i.test(
+    message,
+  );
+}
+
 /**
  * One HTTP call to the hosted API. Uses the plain global fetch unless an egress
  * proxy is configured; then it tunnels through the proxy with node:https.
@@ -313,6 +379,8 @@ export function isProviderId(value: unknown): value is ProviderId {
     value === "ollama27b" ||
     value === "startlux" ||
     value === "startlux27b" ||
+    value === "aixdecision" ||
+    value === "clef2" ||
     value === "jevapi"
   );
 }
@@ -346,6 +414,251 @@ export function resolveEngine(provider?: unknown): EngineConfig {
 
 export function engineList(): EngineConfig[] {
   return PROVIDERS.map((provider) => resolveEngine(provider));
+}
+
+/**
+ * aiXdecision speaks its own protocol:
+ *   POST {endpoint}/v1/decisions
+ *     { model, input: <evidence text>, questions: [ {type,name,instructions,...} ] }
+ *     -> { model, answers: [ {type,name,...} ] }
+ *
+ * The app's questions are a name -> {type, instructions, criteria} map, and
+ * every consumer reads answers as a map keyed by question name. The two
+ * adapters below translate in both directions, so move.ts and the UI stay
+ * unchanged: a "choice" carries its candidates (id -> description) and a
+ * "score" carries its levels (label list).
+ */
+type AixQuestion = {
+  type: "predicate" | "choice" | "score";
+  name: string;
+  instructions: string;
+  choices?: { value: string; description?: string }[];
+  levels?: { label: string; description?: string }[];
+};
+
+type AixRequest = {
+  body: Record<string, unknown>;
+  /** Score levels per question name, needed to label the answer. */
+  levels: Record<string, string[]>;
+};
+
+function toAixRequest(
+  model: string,
+  state: string,
+  questions: Record<string, unknown>,
+): AixRequest {
+  const list: AixQuestion[] = [];
+  const levels: Record<string, string[]> = {};
+
+  for (const [name, raw] of Object.entries(questions)) {
+    const question = (raw || {}) as Record<string, unknown>;
+    const instructions =
+      typeof question.instructions === "string" ? question.instructions : "";
+    const type = question.type;
+    const criteria = question.criteria;
+
+    if (type === "choice") {
+      const choices =
+        criteria && typeof criteria === "object" && !Array.isArray(criteria)
+          ? Object.entries(criteria as Record<string, unknown>).map(
+              ([value, description]) => ({
+                value,
+                description:
+                  typeof description === "string" ? description : undefined,
+              }),
+            )
+          : [];
+      list.push({ type: "choice", name, instructions, choices });
+    } else if (type === "score") {
+      const labels = Array.isArray(criteria)
+        ? criteria.map((label) => String(label))
+        : [];
+      levels[name] = labels;
+      list.push({
+        type: "score",
+        name,
+        instructions,
+        levels: labels.map((label) => ({ label })),
+      });
+    } else {
+      list.push({ type: "predicate", name, instructions });
+    }
+  }
+
+  return { body: { model, input: state, questions: list }, levels };
+}
+
+function fromAixResponse(
+  raw: unknown,
+  levels: Record<string, string[]>,
+): SystemOneResponse {
+  const payload = (raw || {}) as {
+    model?: string;
+    answers?: unknown;
+    usage?: SystemOneResponse["usage"];
+  };
+  const answers: Record<string, any> = {};
+
+  for (const entry of Array.isArray(payload.answers) ? payload.answers : []) {
+    const answer = (entry || {}) as Record<string, any>;
+    if (typeof answer.name !== "string") continue;
+
+    if (answer.type === "choice") {
+      const probabilities: Record<string, number> = {};
+      for (const item of Array.isArray(answer.probabilities)
+        ? answer.probabilities
+        : []) {
+        probabilities[String(item.value)] = item.probability;
+      }
+      answers[answer.name] = {
+        choice: answer.choice,
+        confidence: answer.confidence,
+        probabilities,
+      };
+    } else if (answer.type === "score") {
+      const labels = levels[answer.name] ?? [];
+      const probabilities: Record<string, number> = {};
+      const legend: Record<string, string> = {};
+      for (const item of Array.isArray(answer.probabilities)
+        ? answer.probabilities
+        : []) {
+        const label =
+          typeof item.label === "string"
+            ? item.label
+            : labels[item.value] ?? String(item.value);
+        legend[String(item.value)] = label;
+        probabilities[label] = item.probability;
+      }
+      answers[answer.name] = {
+        score: answer.score,
+        confidence: answer.confidence,
+        probabilities,
+        legend,
+      };
+    } else {
+      answers[answer.name] = { probability: answer.probability };
+    }
+  }
+
+  return { model: payload.model, answers, usage: payload.usage };
+}
+
+/**
+ * Clef-2 speaks the System-1 decision protocol of the patched llama.cpp
+ * runtime: POST {endpoint}/v1/decisions with an evidence string and an object
+ * of typed questions. Differences from aiXdecision that this adapter hides:
+ *   - questions is an OBJECT keyed by name (not an array),
+ *   - "choice" carries a criteria map (key -> description, >= 2),
+ *   - "score" carries a level array (2..10) and answers with an index plus a
+ *     0..n-1 legend,
+ *   - a boolean question is called "noul" and answers with {noul: p},
+ *   - answers come back as an object keyed by question name.
+ */
+type Clef2Question = {
+  type: "noul" | "choice" | "score";
+  instructions: string;
+  criteria?: Record<string, string> | string[];
+};
+
+function toClef2Request(
+  model: string,
+  state: string,
+  questions: Record<string, unknown>,
+): { body: Record<string, unknown> } {
+  const out: Record<string, Clef2Question> = {};
+
+  for (const [name, raw] of Object.entries(questions)) {
+    const question = (raw || {}) as Record<string, unknown>;
+    const instructions =
+      typeof question.instructions === "string" ? question.instructions : "";
+    const criteria = question.criteria;
+
+    if (question.type === "choice") {
+      const map: Record<string, string> = {};
+      if (
+        criteria &&
+        typeof criteria === "object" &&
+        !Array.isArray(criteria)
+      ) {
+        for (const [key, value] of Object.entries(
+          criteria as Record<string, unknown>,
+        )) {
+          map[key] = typeof value === "string" && value ? value : key;
+        }
+      }
+      out[name] = { type: "choice", instructions, criteria: map };
+    } else if (question.type === "score") {
+      const levels = Array.isArray(criteria)
+        ? criteria.map((label) => String(label))
+        : [];
+      out[name] = { type: "score", instructions, criteria: levels };
+    } else {
+      out[name] = { type: "noul", instructions };
+    }
+  }
+
+  return { body: { model, state, questions: out } };
+}
+
+function fromClef2Response(raw: unknown): SystemOneResponse {
+  const payload = (raw || {}) as {
+    model?: string;
+    answers?: Record<string, any>;
+    usage?: SystemOneResponse["usage"];
+  };
+  const answers: Record<string, any> = {};
+  const incoming = payload.answers;
+
+  if (incoming && typeof incoming === "object") {
+    for (const [name, value] of Object.entries(incoming)) {
+      const answer = (value || {}) as Record<string, any>;
+
+      if (answer.type === "choice") {
+        const probabilities: Record<string, number> = {};
+        if (answer.probabilities && typeof answer.probabilities === "object") {
+          for (const [key, probability] of Object.entries(
+            answer.probabilities as Record<string, unknown>,
+          )) {
+            probabilities[key] = Number(probability);
+          }
+        }
+        answers[name] = {
+          choice: answer.choice,
+          confidence: answer.confidence,
+          probabilities,
+        };
+      } else if (answer.type === "score") {
+        // Clef-2 answers with a level index and a legend index -> label; the
+        // app reads legend by rounded index and probabilities by label.
+        const legend: Record<string, string> = {};
+        if (answer.legend && typeof answer.legend === "object") {
+          for (const [key, label] of Object.entries(
+            answer.legend as Record<string, unknown>,
+          )) {
+            legend[key] = String(label);
+          }
+        }
+        const probabilities: Record<string, number> = {};
+        if (answer.probabilities && typeof answer.probabilities === "object") {
+          for (const [key, probability] of Object.entries(
+            answer.probabilities as Record<string, unknown>,
+          )) {
+            probabilities[legend[key] ?? key] = Number(probability);
+          }
+        }
+        answers[name] = {
+          score: answer.score,
+          confidence: answer.confidence,
+          probabilities,
+          legend,
+        };
+      } else if (typeof answer.noul === "number") {
+        answers[name] = { probability: answer.noul };
+      }
+    }
+  }
+
+  return { model: payload.model, answers, usage: payload.usage };
 }
 
 function failure(
@@ -462,6 +775,49 @@ export async function engineHealth(provider?: unknown): Promise<EngineHealth> {
       };
     }
 
+    if (engine.id === "aixdecision" || engine.id === "clef2") {
+      // Both services answer GET /health with {"status":"ok",...} once the
+      // weights are loaded; 503 while the backend is still warming up.
+      // One retry: a tunnel recycle must not paint the header red for 20 s.
+      let response: Response | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          response = await fetch(engine.endpoint + "/health", {
+            cache: "no-store",
+            signal: AbortSignal.timeout(8000),
+          });
+          break;
+        } catch (error) {
+          if (!isTransientNetworkError(error) || attempt === 1) throw error;
+          await sleep(400);
+        }
+      }
+      if (!response)
+        throw new Error(engine.label + " health probe returned nothing");
+      const latencyMs = Date.now() - started;
+      const json = (await response.json().catch(() => null)) as {
+        status?: string;
+        model?: string;
+        backend?: string;
+      } | null;
+      if (!response.ok || !json || json.status !== "ok") {
+        return failure(
+          engine,
+          started,
+          engine.label + " health is not ok (HTTP " + response.status + ")",
+        );
+      }
+      return {
+        ok: true,
+        provider: engine.id,
+        label: engine.label,
+        endpoint: engine.endpoint,
+        transport: engine.transport,
+        latencyMs,
+        model: json.model || engine.model,
+      };
+    }
+
     if (engine.id === "startlux" || engine.id === "startlux27b") {
       // startlux-decide answers GET /health with {"status":"ok","model":...}.
       const response = await fetch(engine.endpoint + "/health", {
@@ -572,11 +928,16 @@ export async function askEngine(
     }
   }
 
-  const body: Record<string, unknown> = {
-    model: engine.model,
-    state,
-    questions,
-  };
+  const aix =
+    engine.id === "aixdecision"
+      ? toAixRequest(engine.model, state, questions)
+      : null;
+  const clef2 =
+    engine.id === "clef2"
+      ? toClef2Request(engine.model, state, questions)
+      : null;
+  const body: Record<string, unknown> = clef2?.body ??
+    aix?.body ?? { model: engine.model, state, questions };
   if (engine.id === "ollama" || engine.id === "ollama27b") {
     // Keep the decision model resident between moves; a cold load of the 9B
     // takes ~110 s, the 27B takes a few minutes. OLLAMA27_KEEP_ALIVE wins for
@@ -597,44 +958,72 @@ export async function askEngine(
       ? 180000
       : engine.id === "ollama27b"
         ? 300000
-        : engine.id === "startlux" ||
-            engine.id === "startlux27b" ||
-            engine.id === "jevapi"
-          ? 120000
-          : 30000;
+        : engine.id === "aixdecision"
+          ? 60000
+          : engine.id === "clef2"
+            ? 120000
+            : engine.id === "startlux" ||
+                engine.id === "startlux27b" ||
+                engine.id === "jevapi"
+              ? 120000
+              : 30000;
+
+  const endpoint = engine.endpoint + decisionPath(engine.id);
+  const headers = {
+    "Content-Type": "application/json",
+    ...authHeaders(engine.id),
+  };
+  const payload = JSON.stringify(body);
+  const postOnce = async (): Promise<CloudResult> => {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: payload,
+      cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await response.text().catch(() => "");
+    return {
+      status: response.status,
+      ok: response.ok,
+      text,
+      json: parseJson(text),
+    };
+  };
 
   let result: CloudResult;
   try {
-    const endpoint = engine.endpoint + decisionPath(engine.id);
-    const headers = {
-      "Content-Type": "application/json",
-      ...authHeaders(engine.id),
-    };
-    const payload = JSON.stringify(body);
-    result =
-      engine.id === "jevapi"
-        ? await cloudRequest(endpoint, {
-            method: "POST",
-            headers,
-            body: payload,
-            timeoutMs,
-          })
-        : await (async () => {
-            const response = await fetch(endpoint, {
-              method: "POST",
-              headers,
-              body: payload,
-              cache: "no-store",
-              signal: AbortSignal.timeout(timeoutMs),
-            });
-            const text = await response.text().catch(() => "");
-            return {
-              status: response.status,
-              ok: response.ok,
-              text,
-              json: parseJson(text),
-            };
-          })();
+    if (engine.id === "jevapi") {
+      result = await cloudRequest(endpoint, {
+        method: "POST",
+        headers,
+        body: payload,
+        timeoutMs,
+      });
+    } else {
+      // A recycled tunnel closes the pooled socket; a fresh connection recovers
+      // within a couple of seconds, so give it three tries before failing.
+      let lastError: unknown;
+      // Cumulative wait ~3.5 s: a tunnel recycle needs ~2 s (1 s detection +
+      // 1 s reconnect), so the last attempt lands after it is back.
+      const retryDelays = [500, 1500, 2000];
+      result = await (async () => {
+        for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+          try {
+            return await postOnce();
+          } catch (error) {
+            lastError = error;
+            if (
+              !isTransientNetworkError(error) ||
+              attempt === retryDelays.length
+            )
+              break;
+            await sleep(retryDelays[attempt]);
+          }
+        }
+        throw lastError;
+      })();
+    }
   } catch (error) {
     throw new Error(
       "cannot reach " +
@@ -662,7 +1051,11 @@ export async function askEngine(
     );
   }
 
-  const json = result.json as SystemOneResponse;
+  const json = clef2
+    ? fromClef2Response(result.json)
+    : aix
+      ? fromAixResponse(result.json, aix.levels)
+      : (result.json as SystemOneResponse);
   return {
     json,
     latencyMs: Date.now() - started,

@@ -1,0 +1,19 @@
+[Unit]
+Description=2048-jevos web UI (aiXdecision engine, direct loopback to :8090)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=laurence
+WorkingDirectory=/data/home/laurence/game2048/jevos
+Environment=NODE_ENV=production
+# Call next directly: under systemd there is no interactive PATH/npx wrapper.
+ExecStart=/usr/bin/node /data/home/laurence/game2048/jevos/node_modules/next/dist/bin/next start -H 0.0.0.0 -p 3101
+Restart=always
+RestartSec=5
+StandardOutput=append:/data/home/laurence/game2048/jevos/.run/web.service.log
+StandardError=append:/data/home/laurence/game2048/jevos/.run/web.service.log
+
+[Install]
+WantedBy=multi-user.target

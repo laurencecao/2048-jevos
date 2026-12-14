@@ -162,7 +162,7 @@ describe("provider resolution", () => {
     expect(resolveEngine("jevos").model).toBe("jev-latest");
   });
 
-  it("lists all six engines", () => {
+  it("lists every engine", () => {
     const engines = engineList();
     expect(engines.map((engine) => engine.id)).toEqual([
       "jevos",
@@ -170,6 +170,8 @@ describe("provider resolution", () => {
       "ollama27b",
       "startlux",
       "startlux27b",
+      "aixdecision",
+      "clef2",
       "jevapi",
     ]);
   });

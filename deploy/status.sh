@@ -19,9 +19,22 @@ STARTLUX_URL="${STARTLUX_URL:-http://127.0.0.1:8081}"
 STARTLUX_MODEL="${STARTLUX_MODEL:-StartLux-Decision-v1.1-9B-Instant}"
 STARTLUX27_URL="${STARTLUX27_URL:-http://127.0.0.1:8082}"
 STARTLUX27_MODEL="${STARTLUX27_MODEL:-StartLux-Decision-v1.1-27B-Instant}"
+AIXDECISION_URL="${AIXDECISION_URL:-http://127.0.0.1:8090}"
+AIXDECISION_HOST="${AIXDECISION_HOST:-10.0.2.160}"
+AIXDECISION_LOCAL_PORT="${AIXDECISION_LOCAL_PORT:-8090}"
+AIXDECISION_MODEL="${AIXDECISION_MODEL:-aiXdecision-261115}"
 JEV_API_URL="${JEV_API_URL:-}"
 JEV_API_KEY="${JEV_API_KEY:-}"
 JEV_API_MODEL="${JEV_API_MODEL:-jev-latest}"
+
+# Next.js reads .env.local; prefer it so this report shows what the running app uses.
+if [ -f "$REPO_DIR/.env.local" ]; then
+  for key in AI_PROVIDER AIXDECISION_URL AIXDECISION_MODEL AIXDECISION_HOST AIXDECISION_LOCAL_PORT \
+             OLLAMA_URL OLLAMA_MODEL STARTLUX_URL JEV_API_URL JEV_API_MODEL; do
+    val="$(sed -n "s/^$key=//p" "$REPO_DIR/.env.local" | tail -1 | tr -d '\r\"')"
+    if [ -n "$val" ]; then declare "$key=$val"; fi
+  done
+fi
 
 echo "repo:  $REPO_DIR"
 echo "data:  $DATA_DIR"
@@ -31,7 +44,7 @@ probe() { # name port path
   pid="$(cat "$DATA_DIR/$1.pid" 2>/dev/null || echo -)"
   echo "$1: http $code  pid $pid  port $2"
 }
-if [ "$AI_PROVIDER" = "ollama" ] || [ "$AI_PROVIDER" = "ollama27b" ] || [ "$AI_PROVIDER" = "startlux" ] || [ "$AI_PROVIDER" = "startlux27b" ] || [ "$AI_PROVIDER" = "jevapi" ]; then
+if [ "$AI_PROVIDER" = "ollama" ] || [ "$AI_PROVIDER" = "ollama27b" ] || [ "$AI_PROVIDER" = "startlux" ] || [ "$AI_PROVIDER" = "startlux27b" ] || [ "$AI_PROVIDER" = "aixdecision" ] || [ "$AI_PROVIDER" = "jevapi" ]; then
   echo "jevos: not started (provider=$AI_PROVIDER)"
 else
   probe jevos "$JEVOS_PORT" /health
@@ -48,6 +61,13 @@ elif [ "$AI_PROVIDER" = "startlux" ] || [ "$AI_PROVIDER" = "startlux27b" ]; then
   code27="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "$STARTLUX27_URL/health" || true)"
   echo "startlux:     http $code    model $STARTLUX_MODEL    url $STARTLUX_URL"
   echo "startlux27b:  http $code27  model $STARTLUX27_MODEL  url $STARTLUX27_URL"
+elif [ "$AI_PROVIDER" = "aixdecision" ]; then
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$AIXDECISION_URL/health" || true)"
+  echo "aixdecision:  http $code    model $AIXDECISION_MODEL    url $AIXDECISION_URL"
+  tpid="$(cat "$REPO_DIR/.run/tunnel.pid" 2>/dev/null || true)"
+  if [ -n "$tpid" ] && kill -0 "$tpid" 2>/dev/null; then tsup="up (pid $tpid)"; else tsup="down"; fi
+  echo "tunnel:       supervisor $tsup    local :$AIXDECISION_LOCAL_PORT -> $AIXDECISION_HOST:8090"
+  echo "              manage: bash deploy/tunnel.sh {start|status|stop|logs}"
 elif [ "$AI_PROVIDER" = "jevapi" ]; then
   if [ -n "$JEV_API_URL" ] && [ -n "$JEV_API_KEY" ]; then
     code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer $JEV_API_KEY" "$JEV_API_URL/health" || true)"
